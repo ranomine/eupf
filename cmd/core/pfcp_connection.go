@@ -492,19 +492,19 @@ func (connection *PfcpConnection) SendReports() {
 				uplink := newReport.UplinkVolume - urr.UrrInfo.UplinkVolume
 				downlink := newReport.DownlinkVolume - urr.UrrInfo.DownlinkVolume
 
-				if uplink+downlink > 0 { //we have usage increment
-					if urr.UrrInfo.VolumeThreshold > 0 && urr.UrrInfo.VolumeThreshold <= uplink+downlink {
-						urr.ReportSeqNumber += 1
-						session.URRSequence += 1
-						SendSessionReportUsage(connection, session.RemoteSEID, assocaition.NewSequenceID(), assocaition.Addr,
-							urrid,
-							session.URRSequence,
-							urr.ReportSeqNumber,
-							uplink,
-							downlink,
-							session.IsSessionTraced(),
-						)
-					}
+				// UrrInfo holds the counters at the last report: it only moves when
+				// the usage since then is reported, or that usage would be lost.
+				if urr.UrrInfo.VolumeThreshold > 0 && urr.UrrInfo.VolumeThreshold <= uplink+downlink {
+					urr.ReportSeqNumber += 1
+					session.URRSequence += 1
+					SendSessionReportUsage(connection, session.RemoteSEID, assocaition.NewSequenceID(), assocaition.Addr,
+						urrid,
+						session.URRSequence,
+						urr.ReportSeqNumber,
+						uplink,
+						downlink,
+						session.IsSessionTraced(),
+					)
 
 					urr.UrrInfo.UplinkVolume = newReport.UplinkVolume
 					urr.UrrInfo.DownlinkVolume = newReport.DownlinkVolume

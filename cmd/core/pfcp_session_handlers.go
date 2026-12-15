@@ -1146,15 +1146,17 @@ func updateURRs(
 		operationPool.Add(Operation{
 			Apply: func() func() error {
 				return func() error {
+					// Only the thresholds change. The datapath counters keep running:
+					// UrrInfo has their values at the last report, not the current ones.
 					session.UpdateUrr(urrID, newUrr.UrrInfo)
-					return mapOperations.UpdateUrr(newUrr.GlobalId, newUrr.UrrInfo)
+					return nil
 				}
 			}(),
 
 			Rollback: func() func() error {
 				return func() error {
 					session.UpdateUrr(urrID, oldUrr.UrrInfo)
-					return mapOperations.UpdateUrr(oldUrr.GlobalId, oldUrr.UrrInfo)
+					return nil
 				}
 			}(),
 		})
