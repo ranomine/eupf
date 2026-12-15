@@ -49,7 +49,7 @@ func waitForAllAssocReleases(ctx context.Context, conns ...*core.PfcpConnection)
 				if conn == nil {
 					continue
 				}
-				totalAssocs += len(conn.NodeAssociations)
+				totalAssocs += conn.GetAssiciationCount()
 			}
 
 			if totalAssocs == 0 {

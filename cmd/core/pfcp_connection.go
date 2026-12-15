@@ -64,6 +64,11 @@ type PfcpConnection struct {
 	PCCRules               map[string]PCCInfo
 	PCCRulesNameLinkURRID  map[uint32][]string
 	profile                PfcpProfile
+
+	// stateMutex guards NodeAssociations, the sessions in them and the local
+	// node ID and addresses. Run holds it while it handles a message or event;
+	// other goroutines take it to read (see session_reader.go) or change them.
+	stateMutex sync.RWMutex
 }
 
 func NewPfcpConnection(
@@ -171,7 +176,9 @@ func (connection *PfcpConnection) Update(
 
 	}
 
+	connection.stateMutex.Lock()
 	connection.nodeId = pfcpNodeId
+	connection.stateMutex.Unlock()
 
 	return nil
 }
@@ -181,18 +188,30 @@ func (connection *PfcpConnection) GetLocalAddr() string {
 }
 
 func (connection *PfcpConnection) UpdateN3Address(n3addr net.IP) {
+	connection.stateMutex.Lock()
+	defer connection.stateMutex.Unlock()
+
 	connection.n3Address = n3addr
 }
 
 func (connection *PfcpConnection) UpdateN9Address(n9addr net.IP) {
+	connection.stateMutex.Lock()
+	defer connection.stateMutex.Unlock()
+
 	connection.n9Address = n9addr
 }
 
 func (connection *PfcpConnection) GetN3Addr() string {
+	connection.stateMutex.RLock()
+	defer connection.stateMutex.RUnlock()
+
 	return connection.n3Address.String()
 }
 
 func (connection *PfcpConnection) GetN9Addr() string {
+	connection.stateMutex.RLock()
+	defer connection.stateMutex.RUnlock()
+
 	return connection.n9Address.String()
 }
 
@@ -269,6 +288,9 @@ func (connection *PfcpConnection) SetRemoteNodes(nodes []AssociationConnector) {
 }
 
 func (connection *PfcpConnection) SendAssociationReleaseRequest() {
+	connection.stateMutex.RLock()
+	defer connection.stateMutex.RUnlock()
+
 	log.Info().Msgf("Send AssociationUpdate with release request for node: %s", connection.nodeId)
 
 	for _, assoc := range connection.NodeAssociations {
@@ -290,13 +312,15 @@ func (connection *PfcpConnection) Run() {
 		select {
 		case <-connection.AssociationSetupTicker.C:
 			log.Debug().Msgf("pfcp address: %s", connection.GetLocalAddr())
-			connection.RefreshAssociations()
+			connection.withStateLock(connection.RefreshAssociations)
 		case associationAddr := <-connection.heartbeatFailedC:
-			connection.DeleteAssociation(associationAddr)
+			connection.withStateLock(func() { connection.DeleteAssociation(associationAddr) })
 		case <-reportTicker.C:
-			connection.SendReports()
+			connection.withStateLock(connection.SendReports)
 		case notification := <-connection.sdfNotifyC:
-			connection.SendReportsSDF(notification.GetURRID(), notification.GetSdfFilter())
+			connection.withStateLock(func() {
+				connection.SendReportsSDF(notification.GetURRID(), notification.GetSdfFilter())
+			})
 		default:
 			_ = connection.udpConn.SetReadDeadline(time.Now().Add(time.Second))
 			n, addr, err := connection.Receive(buf)
@@ -309,9 +333,15 @@ func (connection *PfcpConnection) Run() {
 				continue
 			}
 			log.Debug().Msgf("Received %d bytes from %s", n, addr)
-			connection.Handle(buf[:n], addr)
+			connection.withStateLock(func() { connection.Handle(buf[:n], addr) })
 		}
 	}
+}
+
+func (connection *PfcpConnection) withStateLock(f func()) {
+	connection.stateMutex.Lock()
+	defer connection.stateMutex.Unlock()
+	f()
 }
 
 func (connection *PfcpConnection) Close() {
@@ -401,6 +431,8 @@ func (connection *PfcpConnection) RefreshAssociations() {
 func (connection *PfcpConnection) DeleteAllAssociations() {
 	connection.associationMutex.Lock()
 	defer connection.associationMutex.Unlock()
+	connection.stateMutex.Lock()
+	defer connection.stateMutex.Unlock()
 
 	for assocAddr, assoc := range connection.NodeAssociations {
 		if assoc == nil {
@@ -454,6 +486,9 @@ func (connection *PfcpConnection) DeleteSession(session *Session) {
 }
 
 func (connection *PfcpConnection) GetSessionCount() int {
+	connection.stateMutex.RLock()
+	defer connection.stateMutex.RUnlock()
+
 	count := 0
 	for _, assoc := range connection.NodeAssociations {
 		count += len(assoc.Sessions)
@@ -462,6 +497,9 @@ func (connection *PfcpConnection) GetSessionCount() int {
 }
 
 func (connection *PfcpConnection) GetAssiciationCount() int {
+	connection.stateMutex.RLock()
+	defer connection.stateMutex.RUnlock()
+
 	return len(connection.NodeAssociations)
 }
 
@@ -585,6 +623,9 @@ func (connection *PfcpConnection) SendReportsSDF(referenceID uint32, sdfFilter s
 }
 
 func (connection *PfcpConnection) ReleaseSessionByID(seid uint64) bool {
+	connection.stateMutex.RLock()
+	defer connection.stateMutex.RUnlock()
+
 	for _, assocaition := range connection.NodeAssociations {
 		if session, ok := assocaition.Sessions[seid]; ok {
 			pdrList := []uint16{}
@@ -607,6 +648,9 @@ func (connection *PfcpConnection) ReleaseSessionByID(seid uint64) bool {
 }
 
 func (connection *PfcpConnection) ReleaseSessionByUserID(imsi string, msisdn string) bool {
+	connection.stateMutex.RLock()
+	defer connection.stateMutex.RUnlock()
+
 	for _, assocaition := range connection.NodeAssociations {
 		for _, session := range assocaition.Sessions {
 			if session.IMSI == imsi || session.MSISDN == msisdn {

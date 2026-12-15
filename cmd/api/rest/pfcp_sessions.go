@@ -4,8 +4,12 @@
 package rest
 
 import (
+	"bytes"
+	"encoding/json"
+	"maps"
 	"net"
 	"net/http"
+	"slices"
 	"strconv"
 
 	"github.com/edgecomllc/eupf/cmd/core"
@@ -63,6 +67,10 @@ func (h *ApiHandler) deletePfcpSessions(c *gin.Context) {
 	c.JSON(http.StatusNotFound, gin.H{"error": "can't release session"})
 }
 
+// sessionBatch is how many sessions are read and encoded per lock and then
+// written: it bounds the memory a listing takes and how long PFCP waits for it.
+const sessionBatch = 100
+
 // ListPfcpSessionsFiltered godoc
 //
 //	@Summary	If no parameters are given, list all PFCP sessions. If ip or teid is given, single session will be returned. If both ip and teid are given, it is possible to return two sessions.
@@ -71,78 +79,127 @@ func (h *ApiHandler) deletePfcpSessions(c *gin.Context) {
 //	@Param		ip		query		string	false	"ip"
 //	@Param		teid	query		int		false	"teid"
 //	@Success	200		{object}	[]core.Session
+//	@Failure	400		{string}	string	"Failed to parse IP or TEID"
 //	@Router		/pfcp_sessions [get]
 func (h *ApiHandler) listPfcpSessionsFiltered(c *gin.Context) {
-	var sessions []core.Session
 	sIp := c.Query("ip")
 	sTeid := c.Query("teid")
-	if sIp == "" && sTeid == "" {
-		var sessions []core.Session
-		for _, c := range h.GetPFCPSrv() {
-			newSessions := GetAllSessions(&c.NodeAssociations)
-			sessions = append(sessions, newSessions...)
-		}
-		c.IndentedJSON(http.StatusOK, sessions)
-		return // early return if no parameters are given
-	}
 
+	// One pass over the sessions per filter; each returns at most one session
+	// per PFCP connection. Without filters, one pass returns all of them.
+	var filters []func(*core.Session) bool
 	if sIp != "" {
-		if ip := net.ParseIP(sIp); ip != nil {
-			for _, c := range h.GetPFCPSrv() {
-				if session := FilterSessionsByIP(&c.NodeAssociations, ip); session != nil {
-					sessions = append(sessions, *session) // Append session by IP match
-				}
-			}
-		} else {
+		ip := net.ParseIP(sIp)
+		if ip == nil {
 			c.IndentedJSON(http.StatusBadRequest, "Failed to parse IP")
+			return
 		}
+		filters = append(filters, sessionHasPDR(func(pdr core.SPDRInfo) bool { return pdr.Ipv4.Equal(ip) }))
 	}
-
 	if sTeid != "" {
-		if teid, err := strconv.ParseUint(sTeid, 10, 32); err == nil {
-			for _, c := range h.GetPFCPSrv() {
-				if session := FilterSessionsByTeid(&c.NodeAssociations, uint32(teid)); session != nil {
-					sessions = append(sessions, *session) // Append session by TEID match
-				}
-			}
-		} else {
+		teid, err := strconv.ParseUint(sTeid, 10, 32)
+		if err != nil {
 			c.IndentedJSON(http.StatusBadRequest, "Failed to parse TEID")
+			return
+		}
+		filters = append(filters, sessionHasPDR(func(pdr core.SPDRInfo) bool { return pdr.Teid == uint32(teid) }))
+	}
+
+	stream := newJSONStream(c)
+	stream.raw("[")
+	if len(filters) == 0 {
+		for _, conn := range h.sortedPFCPSrv() {
+			stream.sessions(conn, nil)
 		}
 	}
-	c.IndentedJSON(http.StatusOK, sessions)
-}
-
-func GetAllSessions(nodeMap *map[string]*core.NodeAssociation) (sessions []core.Session) {
-	for _, nodeAssoc := range *nodeMap {
-		for _, session := range nodeAssoc.Sessions {
-			sessions = append(sessions, *session)
+	for _, filter := range filters {
+		for _, conn := range h.sortedPFCPSrv() {
+			stream.sessions(conn, filter)
 		}
 	}
-	return
+	stream.raw("]")
+	stream.flush()
 }
 
-func FilterSessionsByIP(nodeMap *map[string]*core.NodeAssociation, filterByIP net.IP) *core.Session {
-	for _, nodeAssoc := range *nodeMap {
-		for _, session := range nodeAssoc.Sessions {
-			for _, PDR := range session.PDRs {
-				if PDR.Ipv4.Equal(filterByIP) {
-					return session
-				}
+func sessionHasPDR(match func(core.SPDRInfo) bool) func(*core.Session) bool {
+	return func(session *core.Session) bool {
+		for _, pdr := range session.PDRs {
+			if match(pdr) {
+				return true
 			}
 		}
+		return false
 	}
-	return nil
 }
 
-func FilterSessionsByTeid(nodeMap *map[string]*core.NodeAssociation, filterByTeid uint32) *core.Session {
-	for _, nodeAssoc := range *nodeMap {
-		for _, session := range nodeAssoc.Sessions {
-			for _, PDR := range session.PDRs {
-				if PDR.Teid == filterByTeid {
-					return session
-				}
+// sortedPFCPSrv returns the PFCP connections in a fixed order.
+func (h *ApiHandler) sortedPFCPSrv() []*core.PfcpConnection {
+	srv := h.GetPFCPSrv()
+	conns := make([]*core.PfcpConnection, 0, len(srv))
+	for _, name := range slices.Sorted(maps.Keys(srv)) {
+		conns = append(conns, srv[name])
+	}
+	return conns
+}
+
+// jsonStream writes a JSON response piece by piece. After an error (the client
+// is gone), it writes nothing more.
+type jsonStream struct {
+	c     *gin.Context
+	buf   bytes.Buffer
+	first bool // no list element written yet
+	err   error
+}
+
+func newJSONStream(c *gin.Context) *jsonStream {
+	c.Header("Content-Type", "application/json; charset=utf-8")
+	c.Status(http.StatusOK)
+	return &jsonStream{c: c, first: true}
+}
+
+func (s *jsonStream) raw(text string) {
+	s.buf.WriteString(text)
+}
+
+// element adds v to the current list.
+func (s *jsonStream) element(v any) {
+	if !s.first {
+		s.buf.WriteByte(',')
+	}
+	s.first = false
+	b, err := json.Marshal(v)
+	if err != nil {
+		s.err = err
+		return
+	}
+	s.buf.Write(b)
+}
+
+func (s *jsonStream) flush() {
+	if s.err == nil {
+		_, s.err = s.c.Writer.Write(s.buf.Bytes())
+		s.c.Writer.Flush()
+	}
+	s.buf.Reset()
+}
+
+// sessions adds the sessions of conn, or only the first one filter accepts.
+func (s *jsonStream) sessions(conn *core.PfcpConnection, filter func(*core.Session) bool) {
+	for refs := range slices.Chunk(conn.SessionRefs(), sessionBatch) {
+		found := false
+		conn.ReadSessions(refs, func(_ core.SessionRef, session *core.Session) bool {
+			if filter == nil {
+				s.element(session)
+				return s.err == nil
 			}
+			if found = filter(session); found {
+				s.element(session)
+			}
+			return !found
+		})
+		s.flush() // without the lock: the client may be slow
+		if found || s.err != nil || s.c.Request.Context().Err() != nil {
+			return
 		}
 	}
-	return nil
 }

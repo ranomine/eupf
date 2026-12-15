@@ -228,9 +228,11 @@ func UpdateHeartbeatTimeout(
 	heartbeatTimeout uint32,
 ) {
 	for _, connection := range pfcpSrv {
+		connection.stateMutex.RLock()
 		for _, nodeAssociation := range connection.NodeAssociations {
 			nodeAssociation.HeartbeatTimeout.Reset(time.Duration(heartbeatTimeout) * time.Second)
 		}
+		connection.stateMutex.RUnlock()
 	}
 }
 
