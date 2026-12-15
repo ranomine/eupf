@@ -4,6 +4,7 @@
 package core
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"net/netip"
@@ -43,6 +44,7 @@ var pfcpHandlers = PfcpHandlerMap{
 
 type PfcpConnection struct {
 	udpConn                *net.UDPConn
+	udpConnMutex           sync.RWMutex
 	pfcpHandlerMap         PfcpHandlerMap
 	associationMutex       *sync.Mutex
 	NodeAssociations       map[string]*NodeAssociation
@@ -151,7 +153,7 @@ func (connection *PfcpConnection) Update(
 		return err
 	}
 
-	if connection.udpConn.LocalAddr().String() != udpAddr.String() {
+	if connection.socket().LocalAddr().String() != udpAddr.String() {
 		newUdpConn, err := net.ListenUDP("udp", udpAddr)
 		if err != nil {
 			log.Warn().Msgf("Can't listen UDP address: %s", err.Error())
@@ -160,8 +162,10 @@ func (connection *PfcpConnection) Update(
 
 		log.Info().Msgf("Starting new PFCP connection: %v", udpAddr)
 
+		connection.udpConnMutex.Lock()
 		oldUDPConn := connection.udpConn
 		connection.udpConn = newUdpConn
+		connection.udpConnMutex.Unlock()
 
 		if err = oldUDPConn.Close(); err != nil {
 			log.Error().Msgf("Can't close old UDP connection: %s", err.Error())
@@ -177,7 +181,7 @@ func (connection *PfcpConnection) Update(
 }
 
 func (connection *PfcpConnection) GetLocalAddr() string {
-	return connection.udpConn.LocalAddr().String()
+	return connection.socket().LocalAddr().String()
 }
 
 func (connection *PfcpConnection) UpdateN3Address(n3addr net.IP) {
@@ -281,13 +285,40 @@ func (connection *PfcpConnection) SendAssociationReleaseRequest() {
 	}
 }
 
+type pfcpPacket struct {
+	data []byte
+	addr *net.UDPAddr
+}
+
+const (
+	// pfcpQueueLen is how many received messages can wait for Run, on top of
+	// the socket's receive buffer.
+	pfcpQueueLen = 1024
+	// pfcpMaxMessage is the largest UDP payload. A PFCP message isn't limited
+	// to one Ethernet frame: a session with many rules exceeds it.
+	pfcpMaxMessage = 65535
+)
+
+// Run handles PFCP messages and the connection's events (timers, heartbeat
+// failures, SDF notifications) in one goroutine, until the connection is
+// closed. The socket is read in another goroutine, so that an event is handled
+// when it happens and not when the next read returns.
 func (connection *PfcpConnection) Run() {
 	connection.AssociationSetupTicker = time.NewTicker(time.Duration(config.Conf.AssociationSetupTimeout) * time.Second)
 	reportTicker := time.NewTicker(time.Duration(5) * time.Second)
-	buf := make([]byte, 1500)
+	defer reportTicker.Stop()
+
+	packets := make(chan pfcpPacket, pfcpQueueLen)
+	go connection.receiveLoop(packets)
 
 	for {
 		select {
+		case packet, ok := <-packets:
+			if !ok {
+				return
+			}
+			log.Debug().Msgf("Received %d bytes from %s", len(packet.data), packet.addr)
+			connection.Handle(packet.data, packet.addr)
 		case <-connection.AssociationSetupTicker.C:
 			log.Debug().Msgf("pfcp address: %s", connection.GetLocalAddr())
 			connection.RefreshAssociations()
@@ -297,32 +328,46 @@ func (connection *PfcpConnection) Run() {
 			connection.SendReports()
 		case notification := <-connection.sdfNotifyC:
 			connection.SendReportsSDF(notification.GetURRID(), notification.GetSdfFilter())
-		default:
-			_ = connection.udpConn.SetReadDeadline(time.Now().Add(time.Second))
-			n, addr, err := connection.Receive(buf)
-			if err != nil {
-				if err.(*net.OpError).Timeout() {
-					continue
-				}
-				log.Warn().Msgf("Error reading from UDP socket: %s", err.Error())
-				time.Sleep(1 * time.Second)
-				continue
-			}
-			log.Debug().Msgf("Received %d bytes from %s", n, addr)
-			connection.Handle(buf[:n], addr)
 		}
 	}
 }
 
-func (connection *PfcpConnection) Close() {
-	err := connection.udpConn.Close()
-	if err != nil {
-		log.Error().Msgf("Error closing UDP socket: %s", err.Error())
+// receiveLoop reads the PFCP socket into packets until the connection is
+// closed. When Update replaces the socket, it goes on with the new one.
+func (connection *PfcpConnection) receiveLoop(packets chan<- pfcpPacket) {
+	defer close(packets)
+	buf := make([]byte, pfcpMaxMessage)
+
+	for {
+		udpConn := connection.socket()
+		n, addr, err := udpConn.ReadFromUDP(buf)
+		if err != nil {
+			if errors.Is(err, net.ErrClosed) {
+				if connection.socket() == udpConn {
+					return
+				}
+				continue
+			}
+			log.Warn().Msgf("Error reading from UDP socket: %s", err.Error())
+			time.Sleep(1 * time.Second)
+			continue
+		}
+		packets <- pfcpPacket{data: append([]byte(nil), buf[:n]...), addr: addr}
 	}
 }
 
-func (connection *PfcpConnection) Receive(b []byte) (n int, addr *net.UDPAddr, err error) {
-	return connection.udpConn.ReadFromUDP(b)
+// socket returns the current PFCP socket, which Update can replace.
+func (connection *PfcpConnection) socket() *net.UDPConn {
+	connection.udpConnMutex.RLock()
+	defer connection.udpConnMutex.RUnlock()
+	return connection.udpConn
+}
+
+func (connection *PfcpConnection) Close() {
+	err := connection.socket().Close()
+	if err != nil {
+		log.Error().Msgf("Error closing UDP socket: %s", err.Error())
+	}
 }
 
 func (connection *PfcpConnection) Handle(b []byte, addr *net.UDPAddr) {
@@ -332,7 +377,7 @@ func (connection *PfcpConnection) Handle(b []byte, addr *net.UDPAddr) {
 }
 
 func (connection *PfcpConnection) Send(b []byte, addr *net.UDPAddr) (int, error) {
-	return connection.udpConn.WriteTo(b, addr)
+	return connection.socket().WriteTo(b, addr)
 }
 
 func (connection *PfcpConnection) SendMessage(msg message.Message, addr *net.UDPAddr) error {
