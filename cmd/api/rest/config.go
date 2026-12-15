@@ -322,6 +322,7 @@ func (h *ApiHandler) editPFCPTimersConfig(c *gin.Context) {
 	var config PFCPTimersConfig
 	if err := c.ShouldBindJSON(&config); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
 	}
 
 	pfcpSrv := h.GetPFCPSrv()
@@ -352,6 +353,7 @@ func (h *ApiHandler) editGTPPathConfig(c *gin.Context) {
 	var config GTPPathConfig
 	if err := c.ShouldBindJSON(&config); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"error": err.Error()})
+		return
 	}
 
 	core.UpdateGTPManager(h.GtpPathManager, config.GtpPeer, config.GtpEchoInterval)
