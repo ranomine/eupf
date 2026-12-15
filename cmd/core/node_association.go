@@ -38,7 +38,7 @@ func NewNodeAssociation(remoteNodeID string, addr string) *NodeAssociation {
 		NextSessionID:    1,
 		NextSequenceID:   1,
 		Sessions:         make(map[uint64]*Session),
-		HeartbeatChannel: make(chan uint32),
+		HeartbeatChannel: make(chan uint32, 1),
 		ctx:              ctx,
 		ctxCancel:        cancel,
 		// AssociationStart: time.Now(),
@@ -70,6 +70,7 @@ func (association *NodeAssociation) ScheduleHeartbeat(conn *PfcpConnection) {
 	association.HeartbeatTimeout = time.NewTimer(0)
 	defer association.HeartbeatTimeout.Stop()
 
+heartbeats:
 	for {
 		select {
 		case <-heartbeatTicker.C:
@@ -78,24 +79,31 @@ func (association *NodeAssociation) ScheduleHeartbeat(conn *PfcpConnection) {
 
 			association.HeartbeatTimeout.Reset(time.Duration(config.Conf.HeartbeatTimeout) * time.Second)
 
-			select {
-			case <-association.HeartbeatTimeout.C:
-				failedHeartbeats++
-				if failedHeartbeats >= config.Conf.HeartbeatRetries {
-					log.Warn().Msgf("the number of unanswered heartbeats has reached the limit, association deleted: %s", association.Addr)
-					UpfPfcpAssociations.WithLabelValues(association.ID).Set(0)
-					conn.heartbeatFailedC <- association.Addr
+			for answered := false; !answered; {
+				select {
+				case <-association.HeartbeatTimeout.C:
+					failedHeartbeats++
+					if failedHeartbeats >= config.Conf.HeartbeatRetries {
+						log.Warn().Msgf("the number of unanswered heartbeats has reached the limit, association deleted: %s", association.Addr)
+						UpfPfcpAssociations.WithLabelValues(association.ID).Set(0)
+						select {
+						case conn.heartbeatFailedC <- association.Addr:
+						case <-association.ctx.Done():
+						}
+						return
+					}
+					continue heartbeats
+
+				case seq := <-association.HeartbeatChannel:
+					// a late response to an earlier request doesn't answer this one
+					answered = seq == sequence
+
+				case <-association.ctx.Done():
 					return
 				}
-
-			case seq := <-association.HeartbeatChannel:
-				if sequence == seq {
-					association.HeartbeatTimeout.Stop()
-					failedHeartbeats = 0
-				}
-			case <-association.ctx.Done():
-				return
 			}
+			association.HeartbeatTimeout.Stop()
+			failedHeartbeats = 0
 
 		case <-association.ctx.Done():
 			log.Info().Msgf("schedule heartbeat context done, association address: %s", association.Addr)
@@ -104,8 +112,23 @@ func (association *NodeAssociation) ScheduleHeartbeat(conn *PfcpConnection) {
 	}
 }
 
+// HandleHeartbeat passes the sequence number of a Heartbeat Response to
+// ScheduleHeartbeat. It is called by the goroutine that handles all PFCP
+// messages and must not block: ScheduleHeartbeat doesn't read the channel
+// between two heartbeats, and may itself be waiting for that goroutine to take
+// a heartbeat failure. An unread older response is replaced.
 func (association *NodeAssociation) HandleHeartbeat(sequence uint32) {
-	association.HeartbeatChannel <- sequence
+	for {
+		select {
+		case association.HeartbeatChannel <- sequence:
+			return
+		default:
+		}
+		select {
+		case <-association.HeartbeatChannel:
+		default:
+		}
+	}
 }
 
 func (association *NodeAssociation) Close() {
