@@ -119,6 +119,7 @@ func (pdrContext *PDRCreationContext) extractPDR(pdr *ie.IE, spdrInfo *SPDRInfo)
 
 	if sourceInterface, err := pdr.SourceInterface(); err == nil {
 		spdrInfo.SourceInterface = sourceInterface
+		spdrInfo.PdrInfo.Downlink = sourceInterface != ie.SrcInterfaceAccess
 	}
 
 	for _, x := range pdi {

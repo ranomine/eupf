@@ -402,7 +402,10 @@ static __always_inline enum xdp_action handle_gtp_packet(struct packet_context *
 
     const int urr_size = sizeof(pdr->urr_id)/sizeof(pdr->urr_id[0]);
     for (int i = 0; i < urr_size; i++) {
-        update_urr(pdr->urr_id[i], packet_size, 0);
+        if (session->downlink)
+            update_urr(pdr->urr_id[i], 0, packet_size);
+        else
+            update_urr(pdr->urr_id[i], packet_size, 0);
     }
 
     upf_printk("upf: [n3] session for teid:%u far:%d outer_header_removal:%d", teid, pdr->far_id, pdr->outer_header_removal);

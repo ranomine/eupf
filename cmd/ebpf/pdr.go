@@ -36,6 +36,7 @@ type PdrInfo struct {
 	TraceFlag          bool
 	NotifyFlag         bool
 	NRFlag             bool
+	Downlink           bool // Source Interface other than Access: G-PDUs count as downlink usage
 }
 
 type SdfFilter struct {
@@ -422,6 +423,7 @@ func CombinePdrWithSdf(defaultPdr *IpEntrypointPdrInfo, sdfPdr PdrInfo) IpEntryp
 		pdrToStore.DefaultPdr.UrrId = defaultPdr.DefaultPdr.UrrId
 		pdrToStore.TraceFlag = defaultPdr.TraceFlag
 		pdrToStore.NrFlag = defaultPdr.NrFlag
+		pdrToStore.Downlink = defaultPdr.Downlink
 		pdrToStore.SdfMode = 2
 
 	} else {
@@ -435,6 +437,10 @@ func CombinePdrWithSdf(defaultPdr *IpEntrypointPdrInfo, sdfPdr PdrInfo) IpEntryp
 			pdrToStore.NrFlag = 1
 		} else {
 			pdrToStore.NrFlag = 0
+		}
+
+		if sdfPdr.Downlink {
+			pdrToStore.Downlink = 1
 		}
 
 		pdrToStore.SdfMode = 1
@@ -489,6 +495,10 @@ func ToIpEntrypointPdrInfo(defaultPdr PdrInfo) IpEntrypointPdrInfo {
 		pdrToStore.NrFlag = 1
 	} else {
 		pdrToStore.NrFlag = 0
+	}
+
+	if defaultPdr.Downlink {
+		pdrToStore.Downlink = 1
 	}
 
 	return pdrToStore
