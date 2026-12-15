@@ -4,6 +4,7 @@
 package ebpf
 
 import (
+	"bytes"
 	"encoding/binary"
 	"encoding/hex"
 	"errors"
@@ -196,64 +197,95 @@ func testGtpWithPDRBenchmark(bpfObjects *BpfObjects, repeat int) (int64, error) 
 	return duration.Nanoseconds(), nil
 }
 
+// testGtpEcho checks the XDP Echo Response (TS 29.281 7.2.2): S flag, the
+// request's sequence number and the mandatory Recovery IE, whatever the
+// request's framing (with or without Ethernet padding, sequence number or a
+// trailing Private Extension IE).
 func testGtpEcho(t *testing.T, bpfObjects *BpfObjects) error {
 	t.Helper()
 
-	packetArp := gopacket.NewSerializeBuffer()
-	if err := gopacket.SerializeLayers(packetArp, gopacket.SerializeOptions{FixLengths: true},
-		&layers.Ethernet{
-			SrcMAC:       n3MAC,
-			DstMAC:       n9MAC,
-			EthernetType: layers.EthernetTypeIPv4,
-		},
-		&layers.IPv4{
+	cases := []struct {
+		name string
+		gtp  []byte // GTP-U part of the request
+		pad  int    // bytes appended after the UDP payload (Ethernet padding)
+		sqn  uint16 // sequence number expected in the response
+	}{
+		{"no sequence number, no padding", []byte{0x30, 1, 0, 0, 0, 0, 0, 0}, 0, 0},
+		{"sequence number, no padding", []byte{0x32, 1, 0, 4, 0, 0, 0, 0, 0x12, 0x34, 0, 0}, 0, 0x1234},
+		{"sequence number, padded to 60 bytes", []byte{0x32, 1, 0, 4, 0, 0, 0, 0, 0, 7, 0, 0}, 6, 7},
+		{"private extension IE", []byte{0x32, 1, 0, 11, 0, 0, 0, 0, 0xab, 0xcd, 0, 0, 255, 0, 4, 0, 1, 2, 3}, 0, 0xabcd},
+	}
+
+	for _, c := range cases {
+		ipReq := &layers.IPv4{
 			Version:  4,
+			TTL:      64,
 			DstIP:    n3IP,
 			SrcIP:    n9IP,
 			Protocol: layers.IPProtocolUDP,
 			IHL:      5,
-		},
-		&layers.UDP{
-			DstPort: 2152,
-			SrcPort: 2152,
-		},
-		&layers.GTPv1U{
-			Version:        1,
-			MessageType:    1, // GTPU_ECHO_REQUEST
-			TEID:           0,
-			SequenceNumber: 0,
-		},
-	); err != nil {
-		return fmt.Errorf("serializing input packet failed: %v", err)
-	}
-
-	bpfRet, bufOut, err := bpfObjects.UpfIpEntrypointFunc.Test(packetArp.Bytes())
-	if err != nil {
-		return fmt.Errorf("test run failed: %v", err)
-	}
-	if bpfRet != 3 { // XDP_TX
-		return fmt.Errorf("unexpected return value: %d", bpfRet)
-	}
-
-	response := gopacket.NewPacket(bufOut, layers.LayerTypeEthernet, gopacket.Default)
-
-	t.Logf("response: %v", response)
-	t.Logf("gtpLayer: %v", response.Layer(layers.LayerTypeGTPv1U))
-
-	if gtpLayer := response.Layer(layers.LayerTypeGTPv1U); gtpLayer != nil {
-		gtp, _ := gtpLayer.(*layers.GTPv1U)
-
-		if gtp.MessageType != 2 { //GTPU_ECHO_RESPONSE
-			return fmt.Errorf("unexpected gtp response: %d", gtp.MessageType)
 		}
-		if gtp.SequenceNumber != 0 {
-			return fmt.Errorf("unexpected gtp sequence: %d", gtp.SequenceNumber)
+		udpReq := &layers.UDP{DstPort: 2152, SrcPort: 40000}
+		_ = udpReq.SetNetworkLayerForChecksum(ipReq)
+		req := gopacket.NewSerializeBuffer()
+		if err := gopacket.SerializeLayers(req, gopacket.SerializeOptions{FixLengths: true, ComputeChecksums: true},
+			&layers.Ethernet{
+				SrcMAC:       n3MAC,
+				DstMAC:       n9MAC,
+				EthernetType: layers.EthernetTypeIPv4,
+			},
+			ipReq,
+			udpReq,
+			gopacket.Payload(c.gtp),
+		); err != nil {
+			return fmt.Errorf("%s: serializing input packet failed: %v", c.name, err)
 		}
-		if gtp.TEID != 0 {
-			return fmt.Errorf("unexpected gtp TEID: %d", gtp.TEID)
+		in := append(append([]byte{}, req.Bytes()...), make([]byte, c.pad)...)
+
+		bpfRet, out, err := bpfObjects.UpfIpEntrypointFunc.Test(in)
+		if err != nil {
+			return fmt.Errorf("%s: test run failed: %v", c.name, err)
 		}
-	} else {
-		return errors.New("unexpected response")
+		if bpfRet != 3 { // XDP_TX
+			return fmt.Errorf("%s: unexpected return value: %d", c.name, bpfRet)
+		}
+		if len(out) != 14+20+8+14 {
+			return fmt.Errorf("%s: response is %d bytes, want 56: % x", c.name, len(out), out)
+		}
+
+		resp := gopacket.NewPacket(out, layers.LayerTypeEthernet, gopacket.Default)
+		eth, _ := resp.Layer(layers.LayerTypeEthernet).(*layers.Ethernet)
+		ip, _ := resp.Layer(layers.LayerTypeIPv4).(*layers.IPv4)
+		udp, _ := resp.Layer(layers.LayerTypeUDP).(*layers.UDP)
+		if eth == nil || ip == nil || udp == nil {
+			return fmt.Errorf("%s: can't decode response: %v", c.name, resp)
+		}
+		if !bytes.Equal(eth.DstMAC, n3MAC) ||
+			!ip.SrcIP.Equal(n3IP) || !ip.DstIP.Equal(n9IP) ||
+			udp.SrcPort != 2152 || udp.DstPort != 40000 {
+			return fmt.Errorf("%s: addresses not swapped: %v", c.name, resp)
+		}
+		if ip.Length != 42 || udp.Length != 22 {
+			return fmt.Errorf("%s: IP length %d, UDP length %d, want 42 and 22", c.name, ip.Length, udp.Length)
+		}
+		var sum uint32
+		for i := 14; i < 34; i += 2 {
+			sum += uint32(out[i])<<8 | uint32(out[i+1])
+		}
+		for sum > 0xffff {
+			sum = sum&0xffff + sum>>16
+		}
+		if sum != 0xffff {
+			return fmt.Errorf("%s: bad IPv4 header checksum: % x", c.name, out[14:34])
+		}
+		if udp.Checksum != 0 {
+			return fmt.Errorf("%s: UDP checksum %#x left over from the request, want 0 (unused)", c.name, udp.Checksum)
+		}
+		want := []byte{0x32, 2, 0, 6, 0, 0, 0, 0, byte(c.sqn >> 8), byte(c.sqn), 0, 0, 14, 0}
+		if !bytes.Equal(out[42:], want) {
+			return fmt.Errorf("%s: GTP-U response % x, want % x", c.name, out[42:], want)
+		}
+		t.Logf("%s: % x", c.name, out[42:])
 	}
 
 	return nil

@@ -30,34 +30,86 @@ static __always_inline __u32 parse_gtp(struct packet_context *ctx) {
     return gtp->message_type;
 }
 
-static __always_inline __u32 handle_echo_request(struct packet_context *ctx) {
-    struct ethhdr *eth = ctx->eth;
-    struct iphdr *iph = ctx->ip4;
-    struct udphdr *udp = ctx->udp;
-    struct gtpuhdr *gtp = ctx->gtp;
+/* Offset of the GTP-U header in an Echo Request: Ethernet + IPv4 without options + UDP. */
+#define GTPU_ECHO_GTP_OFF (sizeof(struct ethhdr) + sizeof(struct iphdr) + sizeof(struct udphdr))
 
-    gtp->message_type = GTPU_ECHO_RESPONSE;
+/*
+ * Answer a GTP-U Echo Request (TS 29.281 7.2.1) in place with an Echo Response
+ * (7.2.2): header with the S flag and the request's sequence number, then the
+ * mandatory Recovery IE (restart counter 0). The frame is resized to exactly
+ * that length: anything else the request carried (Ethernet padding, a Private
+ * Extension IE) is not echoed.
+ */
+static __always_inline __u32 handle_echo_request(struct packet_context *ctx) {
+    struct xdp_md *xdp = ctx->xdp_ctx;
+    const char *data = (const char *)(long)xdp->data;
+    const char *data_end = (const char *)(long)xdp->data_end;
+    __u16 sqn = 0;
+
+    if (ctx->ip4->ihl != 5) {
+        upf_printk("upf: gtp echo request with IPv4 options, dropped");
+        return XDP_DROP;
+    }
+
+    /* Without IPv4 options (and VLAN tags, which aren't supported) the GTP-U header is at a fixed offset. */
+    const struct gtpuhdr *req = (const struct gtpuhdr *)(data + GTPU_ECHO_GTP_OFF);
+    const struct gtp_hdr_ext *req_ext = (const struct gtp_hdr_ext *)(req + 1);
+    if ((const char *)(req + 1) > data_end)
+        return XDP_DROP;
+    if (req->s) {
+        if ((const char *)(req_ext + 1) > data_end)
+            return XDP_DROP;
+        sqn = req_ext->sqn;
+    }
+
+    const __u32 resp_len = GTPU_ECHO_GTP_OFF + sizeof(struct gtpuhdr) + sizeof(struct gtp_hdr_ext) +
+                           sizeof(struct gtp_u_recovery);
+    const int delta = (int)resp_len - (int)(data_end - data);
+    if (delta != 0 && bpf_xdp_adjust_tail(xdp, delta) != 0) {
+        upf_printk("upf: gtp echo request: can't resize the frame by %d, dropped", delta);
+        return XDP_DROP;
+    }
+
+    /* bpf_xdp_adjust_tail invalidates every packet pointer: take them again. */
+    data = (const char *)(long)xdp->data;
+    data_end = (const char *)(long)xdp->data_end;
+    if (data + resp_len > data_end)
+        return XDP_DROP;
+
+    struct ethhdr *eth = (struct ethhdr *)data;
+    struct iphdr *iph = (struct iphdr *)(eth + 1);
+    struct udphdr *udp = (struct udphdr *)(iph + 1);
+    struct gtpuhdr *gtp = (struct gtpuhdr *)(udp + 1);
+    struct gtp_hdr_ext *ext = (struct gtp_hdr_ext *)(gtp + 1);
+    struct gtp_u_recovery *recovery = (struct gtp_u_recovery *)(ext + 1);
 
     /* TODO: add support GTP over IPv6 */
     swap_ip(iph);
     swap_port(udp);
     swap_mac(eth);
-    
-    //FIXME: Expect here that packet len will be at least 60 bytes and there will be extra room for Recovery field
-    const char *data_end = (void *)(long)ctx->xdp_ctx->data_end;
-    __u32 recovery_length = insert_recovery(gtp, data_end);
-    if(recovery_length)
-    {
-        gtp->message_length = bpf_htons(bpf_ntohs(gtp->message_length) + recovery_length);
-        udp->len = bpf_htons( bpf_ntohs(udp->len) + recovery_length);
-        iph->tot_len = bpf_htons( bpf_ntohs(iph->tot_len) + recovery_length);
-        iph->check = 0;
-        iph->check = ipv4_csum(iph, sizeof(*iph));
-        upf_printk("upf: send gtp echo response with recovery [ %pI4 -> %pI4 ]", &iph->saddr, &iph->daddr);
-    }
-    else {
-        upf_printk("upf: send gtp echo response [ %pI4 -> %pI4 ]", &iph->saddr, &iph->daddr);
-    }
+
+    gtp->version = 1;
+    gtp->pt = 1;
+    gtp->spare = 0;
+    gtp->e = 0;
+    gtp->s = 1;
+    gtp->pn = 0;
+    gtp->message_type = GTPU_ECHO_RESPONSE;
+    gtp->message_length = bpf_htons(sizeof(*ext) + sizeof(*recovery));
+    gtp->teid = 0;
+    ext->sqn = sqn;
+    ext->npdu = 0;
+    ext->next_ext = 0;
+    recovery->type = 14;
+    recovery->value = 0;
+
+    udp->len = bpf_htons(resp_len - sizeof(*eth) - sizeof(*iph));
+    udp->check = 0; /* optional over IPv4 */
+    iph->tot_len = bpf_htons(resp_len - sizeof(*eth));
+    iph->check = 0;
+    iph->check = ipv4_csum(iph, sizeof(*iph));
+
+    upf_printk("upf: send gtp echo response [ %pI4 -> %pI4 ]", &iph->saddr, &iph->daddr);
     return XDP_TX;
 }
 
